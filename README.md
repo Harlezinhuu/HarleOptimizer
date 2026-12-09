@@ -11,7 +11,7 @@ Comunidade: https://discord.gg/rDb9raznQ7
 - **Medição** de FPS (média e 1% low) antes/depois, com **gráfico do histórico** e **cartão de resultado** para postar.
 - **Monitor** com **overlay no jogo** e **alerta de temperatura** da placa de vídeo.
 - **Modo partida**: fecha o que pesa e reabre depois.
-- **Drivers**: drivers do Windows Update escolhendo um por um, dispositivos com problema e links oficiais de vídeo e chipset. Feito para depois de formatar.
+- **Drivers**: lista na hora os dispositivos sem driver e acha o driver pelo ID de hardware, no kit do pendrive ou no Catálogo do Microsoft Update. Não depende do Windows Update, então funciona no Ghost Spectre e em outros Windows com debloat. Também tem os links oficiais de vídeo e chipset. Feito para depois de formatar.
 - **Memória**: limpeza de RAM (cache, lista modificada e working set) na hora ou automática, no estilo do Mem Reduct.
 - **Jogos**: modo partida automático, prioridade alta fixa e placa de vídeo dedicada, jogo por jogo.
 - **Scanner**, **Upgrade** (o que vale trocar no seu PC) e **BIOS** (XMP, Resizable BAR, CSM, Secure Boot/TPM, PBO).

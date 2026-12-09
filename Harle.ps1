@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-    Harle Optimizer 3.6.1
+    Harle Optimizer 3.7
     Otimizador de Windows para jogos: scanner de hardware, ajustes de desempenho,
     registro, debloat, rede e limpeza. Tudo o que o Harle muda fica salvo em
     C:\ProgramData\Harle\backup.json e pode ser revertido pelo proprio app.
@@ -13,7 +13,7 @@
 param([switch]$SelfTest, [switch]$Elevated)
 
 $ProgressPreference = 'SilentlyContinue'
-$script:AppVersion  = '3.6.1'
+$script:AppVersion  = '3.7'
 # Repositorio do GitHub onde ficam as versoes novas, no formato usuario/repositorio. Vazio = nao confere.
 $script:UpdateRepo  = 'Harlezinhuu/HarleOptimizer'
 $script:DiscordUrl  = 'https://discord.gg/rDb9raznQ7'
@@ -3617,13 +3617,18 @@ $after = [Harle.Memory]::Lists()
 
 # ---------------------------------------------------------------------------
 #  Aba Drivers: o que falta depois de formatar.
-#  Drivers vem do Windows Update (assinados pela Microsoft, pelo mesmo servico que o Windows usa), mas a pessoa
-#  escolhe quais e quando. Placa de video e chipset: o Harle mostra a versao instalada e abre o site oficial,
-#  porque o driver do Windows Update costuma ser mais antigo que o do fabricante.
+#  Muito Windows com debloat (Ghost Spectre e parecidos) vem sem o Windows Update, entao a aba nao depende dele:
+#  1) lista na hora os dispositivos sem driver (o mesmo aviso amarelo do Gerenciador de Dispositivos);
+#  2) procura o driver pelo ID de hardware: primeiro no kit do pendrive e depois no Catalogo do Microsoft Update
+#     (catalog.update.microsoft.com), que tem os mesmos drivers assinados que o Windows Update entrega;
+#  3) baixa so por HTTPS de servidores da Microsoft, confere o SHA-256 que o proprio catalogo informa e a
+#     assinatura da Microsoft no .cab, confere se o .inf lista mesmo aquele dispositivo e instala com o pnputil,
+#     que vem em qualquer Windows.
+#  Placa de video e chipset: o Harle mostra a versao instalada e abre o site oficial, porque o driver do
+#  fabricante costuma ser mais novo que o do catalogo.
 # ---------------------------------------------------------------------------
-# Muita gente desliga o Windows Update. O Harle so usa o catalogo de drivers dele, na hora da busca:
-# liga o servico (e o BITS) se estiverem desligados, faz a busca ou a instalacao e devolve tudo como estava.
-# A politica "nao trazer drivers pelo Windows Update" tambem e suspensa so durante esse tempo.
+# O .NET 3.5 (runtimes) ainda vem do Windows Update: liga o servico (e o BITS) so durante a instalacao e devolve
+# tudo como estava. A politica "nao trazer drivers pelo Windows Update" tambem e suspensa so durante esse tempo.
 $script:WuHelperCode = @'
 function Open-Wu {
     $st = @{ Svc = @(); Policy = $false; Blocked = '' }
@@ -3660,67 +3665,247 @@ function Close-Wu($st) {
 }
 '@
 
-$script:DriverScanCode = $script:WuHelperCode + @'
+# Funcoes do catalogo e dos .inf. Ficam num texto porque rodam tambem em segundo plano (outro runspace),
+# e sao carregadas aqui em cima para a interface e para o autoteste usarem as mesmas.
+$script:CatalogLib = @'
+$script:CatalogBase = 'https://www.catalog.update.microsoft.com'
+
+# Linhas da tabela de resultados da busca: Id, titulo, produtos, classificacao, data, versao e tamanho.
+function ConvertFrom-CatalogHtml([string]$Html) {
+    $rows = @()
+    foreach ($m in [regex]::Matches([string]$Html, '<tr\s+id="([0-9a-fA-F-]{36})_R\d+"[^>]*>(.*?)</tr>', 'Singleline')) {
+        $raw = $m.Groups[2].Value
+        $cells = @([regex]::Matches($raw, '<td[^>]*>(.*?)</td>', 'Singleline') | ForEach-Object {
+            ([System.Net.WebUtility]::HtmlDecode(($_.Groups[1].Value -replace '<[^>]+>', ' ')) -replace '\s+', ' ').Trim()
+        })
+        if ($cells.Count -lt 7) { continue }
+        $size = 0.0
+        $sm = [regex]::Match($raw, '_originalSize">\s*(\d+)')
+        if ($sm.Success) { $size = [double]$sm.Groups[1].Value }
+        $date = $null
+        try { $date = [datetime]::ParseExact($cells[4], 'M/d/yyyy', [Globalization.CultureInfo]::InvariantCulture) } catch { }
+        $rows += @{ Id = $m.Groups[1].Value.ToLower(); Title = $cells[1]; Products = $cells[2]; Class = $cells[3]; Date = $date; Version = $cells[5]; Size = $size }
+    }
+    return $rows
+}
+
+# Arquivos da janela de download do catalogo: endereco e SHA-256 (em base64) de cada um.
+function ConvertFrom-CatalogDownload([string]$Html) {
+    $files = @{}
+    foreach ($m in [regex]::Matches([string]$Html, "files\[(\d+)\]\.(url|sha256)\s*=\s*'([^']*)'")) {
+        $i = [int]$m.Groups[1].Value
+        if (-not $files.ContainsKey($i)) { $files[$i] = @{ Url = ''; Sha256 = '' } }
+        if ($m.Groups[2].Value -eq 'url') { $files[$i].Url = $m.Groups[3].Value } else { $files[$i].Sha256 = $m.Groups[3].Value }
+    }
+    return @($files.Keys | Sort-Object | ForEach-Object { $files[$_] } | Where-Object { $_.Url })
+}
+
+# So aceita baixar de servidores da Microsoft, e so por HTTPS.
+function Test-CatalogUrl([string]$Url) {
+    try { $u = [uri]$Url } catch { return $false }
+    return ($u.IsAbsoluteUri -and $u.Scheme -eq 'https' -and $u.Host -match '(?i)(^|\.)(windowsupdate\.com|microsoft\.com)$')
+}
+
+# "24H2" -> 242; ReleaseId antigo "2004" -> 201, "1909" -> 192. Desconhecido -> 0.
+function ConvertTo-WinVerNumber([string]$V) {
+    if ($V -match '^(\d\d)H([12])$') { return [int]$Matches[1] * 10 + [int]$Matches[2] }
+    if ($V -match '^(\d\d)(\d\d)$') { return [int]$Matches[1] * 10 + $(if ([int]$Matches[2] -le 6) { 1 } else { 2 }) }
+    return 0
+}
+
+# O produto do catalogo serve para este Windows? Ex.: "Windows 11 Client, version 24H2 and later, Servicing Drivers",
+# "Windows 10, Vibranium and later, Servicing Drivers", "Windows - Client, version 21H2 and later, Servicing Drivers".
+function Test-CatalogProduct([string]$Products, [int]$WinMajor, [string]$WinVer) {
+    $mine = ConvertTo-WinVerNumber $WinVer
+    foreach ($p in ([string]$Products -split ',\s*(?=Windows)')) {
+        $v = 0
+        $vm = [regex]::Match($p, '(?i)version\s+(\d\d)H([12])')
+        if ($vm.Success) { $v = [int]$vm.Groups[1].Value * 10 + [int]$vm.Groups[2].Value }
+        $fits = ($mine -eq 0 -or $v -le $mine)
+        if ($p -match '(?i)Windows 11') { if ($WinMajor -ge 11 -and $fits) { return $true }; continue }
+        if ($p -match '(?i)Windows 10|Windows - Client') { if ($fits) { return $true } }
+    }
+    return $false
+}
+
+# Candidatos na ordem de tentativa: so drivers; primeiro os feitos para este Windows, depois os mais novos.
+function Select-CatalogCandidates($Rows, [int]$WinMajor, [string]$WinVer, [int]$Max = 6) {
+    $drv = @($Rows | Where-Object { [string]$_.Class -match '^Drivers' })
+    $sorted = @($drv | Sort-Object -Property @{ Expression = { if (Test-CatalogProduct $_.Products $WinMajor $WinVer) { 1 } else { 0 } }; Descending = $true },
+        @{ Expression = { if ($_.Date) { [datetime]$_.Date } else { [datetime]::MinValue } }; Descending = $true })
+    return @($sorted | Select-Object -First $Max)
+}
+
+# IDs para buscar, do mais especifico para o mais geral (no maximo 4).
+function Get-CatalogQueries([string[]]$HwIds) {
+    $seen = @{}
+    $out = @()
+    foreach ($h in @($HwIds)) {
+        $h = ([string]$h).Trim()
+        if (-not $h -or $seen.ContainsKey($h.ToUpper())) { continue }
+        $seen[$h.ToUpper()] = 1
+        $out += $h
+        if ($out.Count -ge 4) { break }
+    }
+    return $out
+}
+
+# O .inf lista um destes IDs de hardware para a arquitetura deste PC? Devolve o ID que bateu (ou $null).
+# So conta o que esta nas secoes de modelos da arquitetura certa ([Fabricante.NTamd64...]), sem os comentarios:
+# um .inf pode citar ntarm64 com a secao vazia, e o mesmo ID pode estar so na secao de outra arquitetura.
+function Test-InfForDevice([string]$Text, [string[]]$HwIds, [string]$Arch) {
+    if (-not $Text) { return $null }
+    $sec = switch -Regex ($Arch) { '^ARM64$' { 'NTarm64' } '^(x86|X86)$' { 'NTx86' } default { 'NTamd64' } }
+    $scope = ''
+    if ([regex]::IsMatch($Text, '(?i)\bNT(amd64|arm64|x86|ia64|arm)\b')) {
+        $parts = [regex]::Split($Text, '(?m)^[ \t]*\[([^\]\r\n]+)\]')
+        $sb = New-Object System.Text.StringBuilder
+        for ($i = 1; $i -lt $parts.Count - 1; $i += 2) {
+            if ($parts[$i] -match "(?i)\.$sec(\.|\s*$)") { [void]$sb.AppendLine($parts[$i + 1]) }
+        }
+        $scope = $sb.ToString()
+    } elseif ($sec -eq 'NTx86') { $scope = $Text }
+    $scope = [regex]::Replace($scope, '(?m);.*$', '')
+    if (-not $scope.Trim()) { return $null }
+    foreach ($h in @($HwIds)) {
+        if (-not $h) { continue }
+        if ([regex]::IsMatch($scope, '(?i)(?<![\w\\&])' + [regex]::Escape([string]$h) + '(?![\w&])')) { return [string]$h }
+    }
+    return $null
+}
+
+# Le um .inf como texto, seja UTF-16 ou ANSI.
+function Read-InfText([string]$Path) {
+    try {
+        $b = [IO.File]::ReadAllBytes($Path)
+        if ($b.Length -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { return [Text.Encoding]::Unicode.GetString($b, 2, $b.Length - 2) }
+        if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { return [Text.Encoding]::UTF8.GetString($b, 3, $b.Length - 3) }
+        return [Text.Encoding]::Default.GetString($b)
+    } catch { return '' }
+}
+'@
+. ([scriptblock]::Create($script:CatalogLib))
+
+# Dispositivos sem driver: codigo de erro no Gerenciador de Dispositivos (menos 22 = desativado por voce e
+# 45 = nao esta conectado agora) e placas de video rodando com o driver basico da Microsoft.
+$script:DeviceScanCode = @'
 $ProgressPreference = 'SilentlyContinue'
-$res = @{ Updates = @(); Problems = @(); Error = ''; Opened = $false }
-$wu = $null
 try {
-    $wu = Open-Wu
-    if ($wu.Blocked) { throw "bloqueado:$($wu.Blocked)" }
-    $res.Opened = (@($wu.Svc | Where-Object { -not $_.Running -or $_.Mode -eq 'Disabled' }).Count -gt 0) -or $wu.Policy
-    $session = New-Object -ComObject Microsoft.Update.Session
-    $session.ClientApplicationID = 'Harle Optimizer'
-    $searcher = $session.CreateUpdateSearcher()
-    $found = $searcher.Search("IsInstalled=0 and Type='Driver' and IsHidden=0")
-    foreach ($u in $found.Updates) {
-        $res.Updates += @{ Id = [string]$u.Identity.UpdateID; Title = [string]$u.Title; Class = [string]$u.DriverClass
-            Maker = [string]$u.DriverManufacturer; Model = [string]$u.DriverModel; Date = $(try { [datetime]$u.DriverVerDate } catch { $null })
-            Size = [double]$u.MaxDownloadSize }
+    foreach ($d in @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop)) {
+        $code = [int]$d.ConfigManagerErrorCode
+        $basic = ([string]$d.Service -eq 'BasicDisplay')
+        if (($code -eq 0 -or $code -eq 22 -or $code -eq 45) -and -not $basic) { continue }
+        $hw = @($d.HardwareID | Where-Object { $_ })
+        if ($hw.Count -eq 0) {
+            try { $hw = @((Get-PnpDeviceProperty -InstanceId ([string]$d.DeviceID) -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction Stop).Data | Where-Object { $_ }) } catch { }
+        }
+        @{ Name = $(if ($d.Name) { [string]$d.Name } else { [string]$d.DeviceID }); Code = $code; Id = [string]$d.DeviceID
+           Hw = [string[]]@($hw | ForEach-Object { [string]$_ }); Class = [string]$d.PNPClass; Basic = $basic }
     }
-} catch { $res.Error = $_.Exception.Message } finally { Close-Wu $script:WuSt }
-try {
-    foreach ($d in @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { $_.ConfigManagerErrorCode -and $_.ConfigManagerErrorCode -ne 22 })) {
-        $res.Problems += @{ Name = $(if ($d.Name) { [string]$d.Name } else { [string]$d.DeviceID }); Code = [int]$d.ConfigManagerErrorCode; Id = [string]$d.DeviceID }
-    }
-} catch { }
-$res
+} catch { "erro|$($_.Exception.Message)" }
 '@
 
-$script:DriverInstallCode = "param([string[]]`$Ids)`n" + $script:WuHelperCode + @'
-$ProgressPreference = 'SilentlyContinue'
-$out = @()
-$wu = $null
-try {
-    $wu = Open-Wu
-    if ($wu.Blocked) { throw "bloqueado:$($wu.Blocked)" }
-    $session = New-Object -ComObject Microsoft.Update.Session
-    $session.ClientApplicationID = 'Harle Optimizer'
-    $found = $session.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Driver' and IsHidden=0")
-    $coll = New-Object -ComObject Microsoft.Update.UpdateColl
-    foreach ($u in $found.Updates) {
-        if ($Ids -contains [string]$u.Identity.UpdateID) {
-            if (-not $u.EulaAccepted) { $u.AcceptEula() }
-            [void]$coll.Add($u)
-        }
+# Procura no kit do pendrive um .inf que liste o dispositivo. Saida: "kit|<Id do dispositivo>|<pasta do driver>".
+$script:KitMatchCode = "param([string]`$Kit, `$Devices, [string]`$Arch)`n" + $script:CatalogLib + @'
+$dd = Join-Path $Kit 'Drivers'
+if (-not (Test-Path -LiteralPath $dd)) { return }
+$left = @{}
+foreach ($d in @($Devices)) { $left[[string]$d.Id] = [string[]]@($d.Hw) }
+foreach ($inf in @(Get-ChildItem -LiteralPath $dd -Recurse -File -Filter '*.inf' -ErrorAction SilentlyContinue)) {
+    if ($left.Count -eq 0) { break }
+    $text = Read-InfText $inf.FullName
+    $rel = $inf.FullName.Substring($dd.Length).TrimStart('\', '/')
+    $folder = ($rel -split '[\\/]')[0]
+    foreach ($id in @($left.Keys)) {
+        if (Test-InfForDevice $text $left[$id] $Arch) { "kit|$id|$folder"; $left.Remove($id) }
     }
-    if ($coll.Count -eq 0) { throw 'nenhum' }
-    $dl = $session.CreateUpdateDownloader(); $dl.Updates = $coll; [void]$dl.Download()
-    $inst = $session.CreateUpdateInstaller(); $inst.Updates = $coll
-    $r = $inst.Install()
-    for ($i = 0; $i -lt $coll.Count; $i++) { $out += "item|$($coll.Item($i).Title)|$($r.GetUpdateResult($i).ResultCode)" }
-    $out += "fim|$($r.ResultCode)|$($r.RebootRequired)"
-} catch { $out += "erro|$($_.Exception.Message)" } finally { Close-Wu $script:WuSt }
+}
+'@
+
+# Busca de um dispositivo no catalogo. Tenta do ID mais especifico ao mais geral e para no primeiro com resultado.
+$script:CatalogSearchCode = "param([string[]]`$HwIds, [int]`$WinMajor, [string]`$WinVer)`n" + $script:CatalogLib + @'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$out = @{ Rows = @(); Query = ''; Error = '' }
+try {
+    foreach ($q in @(Get-CatalogQueries $HwIds)) {
+        $r = Invoke-WebRequest -Uri ($script:CatalogBase + '/Search.aspx?q=' + [uri]::EscapeDataString($q)) -UseBasicParsing -TimeoutSec 60 -Headers @{ 'User-Agent' = 'Mozilla/5.0 HarleOptimizer' } -ErrorAction Stop
+        $c = @(Select-CatalogCandidates @(ConvertFrom-CatalogHtml ([string]$r.Content)) $WinMajor $WinVer)
+        if ($c.Count -gt 0) { $out.Rows = $c; $out.Query = $q; break }
+    }
+} catch { $out.Error = $_.Exception.Message }
 $out
 '@
 
-# Erro da busca em palavras simples.
-function Get-WuErrorText([string]$Err) {
-    if ($Err -match 'bloqueado:politica') { return 'O acesso ao Windows Update foi bloqueado por uma política neste PC (algum otimizador ou a empresa). O Harle não desfaz isso sozinho; use os sites oficiais logo abaixo.' }
-    if ($Err -match 'bloqueado:wsus') { return 'Este PC busca atualizações num servidor da empresa (WSUS), e não na Microsoft. Use os sites oficiais logo abaixo.' }
-    if ($Err -match 'Service|servi') { return 'Não deu para ligar o serviço do Windows Update; algum programa pode ter bloqueado ele. Use os sites oficiais logo abaixo.' }
-    if ($Err -match '0x8024402C|0x80072EE7|0x80072EFD|0x8024401C') { return 'Sem conexão com os servidores da Microsoft. Confira a internet e tente de novo.' }
-    return $Err
-}
+# Baixa e instala o driver de um dispositivo. Tenta ate 3 candidatos: pula o que nao for deste dispositivo ou
+# desta arquitetura, o que nao passar nas conferencias e o que o Windows nao aplicar ao dispositivo.
+# Saida: "tenta|titulo|motivo" para cada um que pulou e "ok|titulo|codigo do pnputil" ou "nada|".
+$script:CatalogInstallCode = "param(`$Rows, [string[]]`$HwIds, [string]`$Arch, [string]`$DeviceId, [bool]`$Basic)`n" + $script:CatalogLib + @'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$out = @()
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('Harle-drv-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+$done = $false
+$n = 0
+try {
+    foreach ($row in @($Rows)) {
+        if ($n -ge 3) { break }
+        $id = [string]$row.Id
+        if ($id -notmatch '^[0-9a-f-]{36}$') { continue }
+        $n++
+        $title = ([string]$row.Title).Replace('|', '/')
+        try {
+            $body = 'updateIDs=' + [uri]::EscapeDataString('[{"size":0,"languages":"","uidInfo":"' + $id + '","updateID":"' + $id + '"}]')
+            $r = Invoke-WebRequest -Uri ($script:CatalogBase + '/DownloadDialog.aspx') -Method Post -Body $body -ContentType 'application/x-www-form-urlencoded' -UseBasicParsing -TimeoutSec 60 -Headers @{ 'User-Agent' = 'Mozilla/5.0 HarleOptimizer' } -ErrorAction Stop
+            $files = @(ConvertFrom-CatalogDownload ([string]$r.Content))
+            if ($files.Count -eq 0) { throw 'o catálogo não entregou o arquivo' }
+            $dir = Join-Path $tmp "c$n"
+            $x = Join-Path $dir 'x'
+            New-Item -ItemType Directory -Path $x -Force | Out-Null
+            foreach ($f in $files) {
+                if (-not (Test-CatalogUrl $f.Url)) { throw 'endereço fora da Microsoft' }
+                $cab = Join-Path $dir ([IO.Path]::GetFileName(([uri]$f.Url).AbsolutePath))
+                Invoke-WebRequest -Uri $f.Url -OutFile $cab -UseBasicParsing -TimeoutSec 3600 -ErrorAction Stop
+                if ($f.Sha256) {
+                    $sha = [Security.Cryptography.SHA256]::Create()
+                    $fs = [IO.File]::OpenRead($cab)
+                    try { $got = [Convert]::ToBase64String($sha.ComputeHash($fs)) } finally { $fs.Dispose(); $sha.Dispose() }
+                    if ($got -ne $f.Sha256) { throw 'SHA-256 diferente do informado pelo catálogo' }
+                }
+                $sig = Get-AuthenticodeSignature -LiteralPath $cab
+                if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'arquivo sem a assinatura da Microsoft' }
+                if ($cab -match '(?i)\.cab$') {
+                    $null = & (Join-Path $env:WINDIR 'System32\expand.exe') -F:* $cab $x 2>&1
+                    if ($LASTEXITCODE -ne 0) { throw "expand $LASTEXITCODE" }
+                } else { Copy-Item -LiteralPath $cab -Destination $x }
+            }
+            $hit = $null
+            foreach ($inf in @(Get-ChildItem -LiteralPath $x -Recurse -File -Filter '*.inf' -ErrorAction SilentlyContinue)) {
+                if (Test-InfForDevice (Read-InfText $inf.FullName) $HwIds $Arch) { $hit = $inf; break }
+            }
+            if (-not $hit) { throw 'o driver não é para este dispositivo ou para este Windows' }
+            $null = & (Join-Path $env:WINDIR 'System32\pnputil.exe') /add-driver $hit.FullName /install 2>&1
+            $code = $LASTEXITCODE
+            if ($code -eq 259) { throw 'o Windows não achou um dispositivo que use este driver' }
+            if ($code -ne 0 -and $code -ne 3010) { throw "o Windows recusou (pnputil $code)" }
+            # Confere se o dispositivo saiu do aviso amarelo (ou do driver basico de video).
+            $still = $false
+            try {
+                $q = $DeviceId.Replace('\', '\\').Replace("'", "''")
+                $d = Get-CimInstance Win32_PnPEntity -Filter "DeviceID='$q'" -ErrorAction Stop | Select-Object -First 1
+                if ($d) { $still = ($Basic -and [string]$d.Service -eq 'BasicDisplay') -or (-not $Basic -and @(1, 18, 28, 31, 39) -contains [int]$d.ConfigManagerErrorCode) }
+            } catch { }
+            if ($still -and $code -ne 3010) { throw 'instalou, mas o Windows não usou no dispositivo' }
+            $out += "ok|$title|$code"
+            $done = $true
+            break
+        } catch { $out += "tenta|$title|$($_.Exception.Message)" }
+    }
+} finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+if (-not $done) { $out += 'nada|' }
+$out
+'@
 
 # O que cada codigo do Gerenciador de Dispositivos quer dizer.
 function Get-DeviceCodeText([int]$Code) {
@@ -3732,14 +3917,31 @@ function Get-DeviceCodeText([int]$Code) {
         31 { 'O Windows não conseguiu carregar o driver.' }
         39 { 'O driver está corrompido ou faltando.' }
         43 { 'O Windows parou o dispositivo porque ele relatou um problema (driver ou hardware).' }
-        45 { 'Não está conectado agora.' }
         default { (Tx 'Problema com o código {0} no Gerenciador de Dispositivos.' $Code) }
     }
 }
 
-# Marcados por padrao: tudo, menos placa de video (o driver do fabricante e melhor e mais novo).
-function Test-DriverDefaultPick($U) {
-    return -not ([string]$U.Class -match '^(Display|Video)' -or [string]$U.Title -match '(?i)nvidia|radeon|geforce|intel.*graphics|arc\b')
+# Fabricante pelo codigo do ID de hardware (VEN_ da placa ou VID_ do USB). So os mais comuns em PCs de jogo.
+$script:HwVendors = @{
+    '8086' = 'Intel'; '8087' = 'Intel'; '10DE' = 'NVIDIA'; '1002' = 'AMD'; '1022' = 'AMD'; '10EC' = 'Realtek'; '0BDA' = 'Realtek'
+    '14E4' = 'Broadcom'; '168C' = 'Qualcomm Atheros'; '0CF3' = 'Qualcomm Atheros'; '17CB' = 'Qualcomm'; '1969' = 'Qualcomm Atheros (Killer)'
+    '1B21' = 'ASMedia'; '1B4B' = 'Marvell'; '1D6A' = 'Aquantia (Marvell)'; '1912' = 'Renesas'; '1106' = 'VIA'; '13D3' = 'AzureWave'
+    '0489' = 'Foxconn'; '144D' = 'Samsung'; '15B7' = 'SanDisk (WD)'; '1C5C' = 'SK hynix'; '126F' = 'Silicon Motion'; '1179' = 'Toshiba'
+    '1987' = 'Phison'; '2646' = 'Kingston'; '1CC1' = 'ADATA'; '1E0F' = 'KIOXIA'; '046D' = 'Logitech'; '1532' = 'Razer'; '045E' = 'Microsoft'
+    '1038' = 'SteelSeries'; '1B1C' = 'Corsair'; '0951' = 'HyperX'; '3434' = 'Keychron'; '258A' = 'Sinowealth'; '0B05' = 'ASUS'; '1462' = 'MSI'
+    '1849' = 'ASRock'; '1458' = 'Gigabyte'; '1043' = 'ASUS'; '17AA' = 'Lenovo'; '103C' = 'HP'; '1028' = 'Dell'; '1025' = 'Acer'
+    '8564' = 'Transcend'; '0781' = 'SanDisk'; '054C' = 'Sony'; '28DE' = 'Valve'; '2DC8' = '8BitDo'; '1915' = 'Nordic'; '0A12' = 'Cambridge Silicon Radio'
+}
+function Get-HwVendor([string[]]$HwIds) {
+    foreach ($h in @($HwIds)) {
+        $m = [regex]::Match([string]$h, '(?i)(?:VEN|VID)_([0-9A-F]{4})')
+        if ($m.Success) {
+            $k = $m.Groups[1].Value.ToUpper()
+            if ($script:HwVendors.ContainsKey($k)) { return $script:HwVendors[$k] }
+            return $null
+        }
+    }
+    return $null
 }
 
 function Get-DriverSites($Specs) {
@@ -3752,7 +3954,7 @@ function Get-DriverSites($Specs) {
     }
     $cpu = [string]$Specs.Cpu.Name
     if ($cpu -match 'AMD|Ryzen') { $out += @{ Part = $cpu; Name = 'Driver de chipset da AMD (Ryzen): melhora o agendamento dos núcleos e a energia'; Url = 'https://www.amd.com/pt/support/download/drivers.html'; Gpu = $null } }
-    elseif ($cpu -match 'Intel') { $out += @{ Part = $cpu; Name = 'Chipset Intel: vem pelo Windows Update; o Assistente da Intel confere se falta algo'; Url = 'https://www.intel.com.br/content/www/br/pt/support/detect.html'; Gpu = $null } }
+    elseif ($cpu -match 'Intel') { $out += @{ Part = $cpu; Name = 'Chipset Intel: o Assistente da Intel confere se falta algo'; Url = 'https://www.intel.com.br/content/www/br/pt/support/detect.html'; Gpu = $null } }
     return $out
 }
 
@@ -5258,7 +5460,7 @@ $script:Pages = @{
     upgrade = @{ Title = 'Upgrade'; Sub = 'O que vale trocar neste PC, na ordem em que rende mais, com base no hardware que o scanner encontrou.' }
     scan  = @{ Title = 'Scanner';  Sub = 'O hardware e o sistema que o Harle encontrou neste PC.' }
     guide = @{ Title = 'Guia de vídeo e jogos'; Sub = 'As configurações do driver de vídeo e de dentro dos jogos que mais pesam no FPS.' }
-    drv = @{ Title = 'Drivers'; Sub = 'Para depois de formatar: kit no pendrive com os drivers deste PC, runtimes para jogos, drivers do Windows Update e os sites oficiais de vídeo e chipset.' }
+    drv = @{ Title = 'Drivers'; Sub = 'Para depois de formatar: kit no pendrive com os drivers deste PC, runtimes para jogos, drivers que faltam pelo catálogo da Microsoft e os sites oficiais de vídeo e chipset.' }
     mem = @{ Title = 'Memória'; Sub = 'Limpeza de RAM: cache do Windows, lista modificada e memória dos programas, na hora ou automática.' }
     games = @{ Title = 'Jogos'; Sub = 'Ajustes por jogo: modo partida automático, prioridade alta e placa de vídeo dedicada.' }
     online = @{ Title = 'Online'; Sub = 'Ping e estabilidade até os data centers dos jogos, DNS mais rápido e overlays que pesam no jogo.' }
@@ -7590,58 +7792,147 @@ function Update-OnlineView {
 }
 
 # ----- Drivers -----
-$script:DrvScan = $null
-$script:DrvPick = @{}
-$script:DrvResult = @()
+$script:DevScan  = $null   # @{ Items = @(dispositivos); Error = ''; Kit = @{ Id -> pasta do kit } }
+$script:DevFound = @{}     # Id do dispositivo -> resultado da busca no catalogo (@{ Rows; Query; Error })
+$script:DevDone  = @{}     # Id do dispositivo -> @{ Ok; Text } da ultima instalacao
 
-function Invoke-DriverScan {
+function Get-WinTarget {
+    $build = 0
+    try { $build = [int](Get-RegState 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'CurrentBuildNumber').Value } catch { }
+    $ver = ''
+    try { $ver = [string](Get-RegState 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'DisplayVersion').Value } catch { }
+    if (-not $ver) { try { $ver = [string](Get-RegState 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'ReleaseId').Value } catch { } }
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { [string]$env:PROCESSOR_ARCHITECTURE }
+    return @{ Major = $(if ($build -ge 22000) { 11 } else { 10 }); Ver = $ver; Arch = $(if ($arch -eq 'AMD64') { 'x64' } elseif ($arch -eq 'ARM64') { 'ARM64' } else { 'x86' }) }
+}
+
+function Get-DevItem([string]$Id) {
+    return @(@(if ($script:DevScan) { $script:DevScan.Items }) | Where-Object { [string]$_.Id -eq $Id }) | Select-Object -First 1
+}
+
+# Lista local e rapida: nao usa internet nem o Windows Update.
+function Invoke-DeviceScan {
     if ($script:Busy) { return }
     Set-Busy $true
     try {
-        Set-Status 'Procurando drivers no Windows Update. Pode levar de 1 a 3 minutos...'
-        $r = @(Invoke-Background $script:DriverScanCode $null)
-        $script:DrvScan = if ($r.Count -gt 0) { $r[$r.Count - 1] } else { @{ Updates = @(); Problems = @(); Error = 'sem resposta' } }
-        $script:DrvPick = @{}
-        foreach ($u in @($script:DrvScan.Updates)) { $script:DrvPick[$u.Id] = Test-DriverDefaultPick $u }
-        Write-Log "Drivers: $(@($script:DrvScan.Updates).Count) no Windows Update, $(@($script:DrvScan.Problems).Count) dispositivos com problema $($script:DrvScan.Error)"
-        if ($script:DrvScan.Error) { Set-Status (Tx 'O Windows Update não respondeu: {0}' (Get-WuErrorText $script:DrvScan.Error)) }
-        else { Set-Status (Tx 'Busca concluída: {0} drivers disponíveis.' (@($script:DrvScan.Updates).Count)) }
+        Set-Status 'Verificando os dispositivos...'
+        $r = @(Invoke-Background $script:DeviceScanCode $null)
+        $err = @($r | Where-Object { $_ -is [string] -and $_.StartsWith('erro|') }) | Select-Object -First 1
+        $items = @($r | Where-Object { $_ -is [hashtable] })
+        $script:DevScan = @{ Items = $items; Error = $(if ($err) { $err.Substring(5) } else { '' }); Kit = @{} }
+        $kit = Get-CurrentKit
+        if ($kit -and $items.Count -gt 0) {
+            Set-Status 'Procurando os drivers no kit do pendrive...'
+            $t = Get-WinTarget
+            $devs = @($items | ForEach-Object { @{ Id = $_.Id; Hw = [string[]]@($_.Hw) } })
+            foreach ($l in @(Invoke-Background $script:KitMatchCode @{ Kit = $kit.Dir; Devices = $devs; Arch = $t.Arch })) {
+                $f = ([string]$l).Split('|', 3)
+                if ($f[0] -eq 'kit' -and $f.Count -eq 3) { $script:DevScan.Kit[$f[1]] = $f[2] }
+            }
+        }
+        # Resultados antigos de quem ja saiu da lista nao servem mais.
+        foreach ($k in @($script:DevFound.Keys)) { if (-not (Get-DevItem $k)) { $script:DevFound.Remove($k) } }
+        Write-Log "Drivers: $($items.Count) dispositivos sem driver, $($script:DevScan.Kit.Count) achados no kit $($script:DevScan.Error)"
+        if ($script:DevScan.Error) { Set-Status (Tx 'Não deu para ler os dispositivos: {0}' $script:DevScan.Error) }
+        elseif ($items.Count -eq 0) { Set-Status 'Nenhum dispositivo sem driver.' }
+        elseif ($items.Count -eq 1) { Set-Status 'Um dispositivo sem driver. Use Procurar driver nele.' }
+        else { Set-Status (Tx '{0} dispositivos sem driver. Use Procurar driver em cada um ou Procurar todos no catálogo.' $items.Count) }
     } catch { Show-Error $_ } finally { Set-Busy $false }
     Update-DriversView
 }
 
-function Invoke-DriverInstall {
-    if ($script:Busy -or -not $script:DrvScan) { return }
-    $ids = @($script:DrvScan.Updates | Where-Object { $script:DrvPick[$_.Id] } | ForEach-Object { $_.Id })
-    if ($ids.Count -eq 0) { Set-Status 'Marque pelo menos um driver.'; return }
+function Invoke-CatalogSearch([string[]]$Ids) {
+    if ($script:Busy -or -not $script:DevScan) { return }
+    $list = @($Ids | ForEach-Object { Get-DevItem $_ } | Where-Object { $_ -and @($_.Hw).Count -gt 0 })
+    if ($list.Count -eq 0) { Set-Status 'Esse dispositivo não informa um ID de hardware, então não dá para procurar o driver.'; return }
+    $t = Get-WinTarget
     Set-Busy $true
-    $reboot = $false
+    try {
+        $i = 0; $hits = 0
+        foreach ($d in $list) {
+            $i++
+            Set-Status (Tx 'Procurando no catálogo da Microsoft ({0} de {1}): {2}' $i $list.Count ([string]$d.Name))
+            $r = @(Invoke-Background $script:CatalogSearchCode @{ HwIds = [string[]]@($d.Hw); WinMajor = $t.Major; WinVer = [string]$t.Ver }) | Select-Object -Last 1
+            if (-not ($r -is [hashtable])) { $r = @{ Rows = @(); Query = ''; Error = 'sem resposta' } }
+            $script:DevFound[[string]$d.Id] = $r
+            if (@($r.Rows).Count -gt 0) { $hits++ }
+            Write-Log "Catalogo, $($d.Name): $(@($r.Rows).Count) candidatos por '$($r.Query)' $($r.Error)"
+        }
+        $errs = @($list | Where-Object { $script:DevFound[[string]$_.Id].Error })
+        if ($errs.Count -eq $list.Count) { Set-Status (Tx 'O catálogo da Microsoft não respondeu: {0}' ([string]$script:DevFound[[string]$errs[0].Id].Error)) }
+        else { Set-Status (Tx 'Busca concluída: driver encontrado para {0} de {1} dispositivos.' $hits $list.Count) }
+    } catch { Show-Error $_ } finally { Set-Busy $false }
+    Update-DriversView
+}
+
+function Invoke-CatalogInstall([string[]]$Ids) {
+    if ($script:Busy -or -not $script:DevScan) { return }
+    $list = @($Ids | ForEach-Object { Get-DevItem $_ } | Where-Object { $_ -and $script:DevFound.ContainsKey([string]$_.Id) -and @($script:DevFound[[string]$_.Id].Rows).Count -gt 0 })
+    if ($list.Count -eq 0) { Set-Status 'Procure os drivers no catálogo antes de instalar.'; return }
+    $t = Get-WinTarget
+    Set-Busy $true
+    $ok = 0; $bad = 0; $reboot = $false
     try {
         if (-not $script:RestoreDone) {
             Set-Status 'Criando um ponto de restauração do Windows antes de instalar...'
             $script:RestoreDone = New-RestorePoint
         }
-        Set-Status (Tx 'Baixando e instalando {0} drivers. Pode levar alguns minutos; a janela continua respondendo.' $ids.Count)
-        $lines = @(Invoke-Background $script:DriverInstallCode @{ Ids = [string[]]$ids })
-        $script:DrvResult = @()
-        $ok = 0; $bad = 0
-        foreach ($l in $lines) {
-            $f = ([string]$l).Split('|')
-            if ($f[0] -eq 'item') {
-                $good = (@('2', '3') -contains $f[2])
-                if ($good) { $ok++ } else { $bad++ }
-                $script:DrvResult += @{ Title = $f[1]; Ok = $good }
-                Write-Log "Driver $($f[1]): resultado $($f[2])"
-            } elseif ($f[0] -eq 'fim') { $reboot = ($f[2] -eq 'True') }
-            elseif ($f[0] -eq 'erro') { Write-Log "Drivers: $($f[1])"; $bad++ }
+        $i = 0
+        foreach ($d in $list) {
+            $i++
+            Set-Status (Tx 'Baixando e instalando o driver ({0} de {1}): {2}. A janela continua respondendo.' $i $list.Count ([string]$d.Name))
+            $rows = @($script:DevFound[[string]$d.Id].Rows)
+            $lines = @(Invoke-Background $script:CatalogInstallCode @{ Rows = $rows; HwIds = [string[]]@($d.Hw); Arch = $t.Arch; DeviceId = [string]$d.Id; Basic = [bool]$d.Basic })
+            $why = @()
+            $res = $null
+            foreach ($l in $lines) {
+                $f = ([string]$l).Split('|', 3)
+                switch ($f[0]) {
+                    'ok'    { $res = @{ Ok = $true; Text = (Tx 'Instalado: {0}.' $f[1]) }; if ($f[2] -eq '3010') { $reboot = $true } }
+                    'tenta' { $why += "$($f[1]): $(Tr $f[2])" }
+                }
+                Write-Log "Driver $($d.Name): $l"
+            }
+            if (-not $res) {
+                $last = if ($why.Count -gt 0) { $why[$why.Count - 1] } else { (Tr 'nenhum candidato serviu.') }
+                $res = @{ Ok = $false; Text = (Tx 'Não instalou. Último motivo: {0}' $last) }
+            }
+            if ($res.Ok) { $ok++ } else { $bad++ }
+            $script:DevDone[[string]$d.Id] = $res
         }
-        $msg = (Tx 'Drivers: {0} instalados, {1} com falha.' $ok $bad)
+        $msg = (Tx 'Drivers: {0} instalados, {1} sem sucesso.' $ok $bad)
         if ($reboot) { $msg += ' ' + (Tr 'Reinicie o PC para terminar.') }
         Set-Status $msg
+        Write-Log $msg
     } catch { Show-Error $_ } finally { Set-Busy $false }
-    # Depois de instalar, a lista do Windows Update muda: busca de novo.
-    $script:DrvScan = $null
-    Update-DriversView
+    # Depois de instalar, a lista muda: verifica de novo, guardando a mensagem para mostrar no topo.
+    $keep = [string]$script:ui.StatusText.Text
+    Invoke-DeviceScan
+    if ($keep) { Set-Status $keep }
+}
+
+function Invoke-KitDeviceInstall([string[]]$Ids) {
+    if ($script:Busy -or -not $script:DevScan) { return }
+    $kit = Get-CurrentKit
+    if (-not $kit) { Set-Status 'Nenhum kit encontrado. Conecte o pendrive com a pasta Harle-Kit.'; return }
+    $folders = @($Ids | ForEach-Object { $script:DevScan.Kit[[string]$_] } | Where-Object { $_ } | Select-Object -Unique)
+    if ($folders.Count -eq 0) { Set-Status 'O kit não tem driver para esse dispositivo.'; return }
+    Set-Busy $true
+    try {
+        if (-not $script:RestoreDone) { Set-Status 'Criando um ponto de restauração do Windows antes de instalar...'; $script:RestoreDone = New-RestorePoint }
+        Set-Status (Tx 'Instalando {0} drivers do kit...' $folders.Count)
+        $lines = @(Invoke-Background $script:KitDriverCode @{ Kit = $kit.Dir; Folders = [string[]]$folders })
+        $fim = @($lines | Where-Object { ([string]$_).StartsWith('fim|') }) | Select-Object -Last 1
+        $f = ([string]$fim).Split('|')
+        foreach ($l in $lines) { if (([string]$l).StartsWith('falha|')) { Write-Log "Kit, driver: $l" } }
+        $msg = (Tx 'Drivers do kit: {0} instalados, {1} com falha.' $f[1] $f[2])
+        if ($f[3] -eq 'True') { $msg += ' ' + (Tr 'Reinicie o PC para terminar.') }
+        Set-Status $msg
+        Write-Log $msg
+    } catch { Show-Error $_ } finally { Set-Busy $false }
+    $keep = [string]$script:ui.StatusText.Text
+    Invoke-DeviceScan
+    if ($keep) { Set-Status $keep }
 }
 
 # ----- Kit de formatacao e runtimes -----
@@ -7869,60 +8160,63 @@ function Update-DriversView {
     $panel.Children.Clear()
     Add-KitCards $panel
 
-    # Windows Update
+    # Dispositivos sem driver: kit do pendrive e Catalogo do Microsoft Update
     $c = New-Xaml $GuideXaml
-    $c.FindName('Title').Text = 'Drivers pelo Windows Update'
-    $c.FindName('Intro').Text = 'Drivers oficiais, assinados pela Microsoft, tirados do catálogo do Windows Update. Funciona mesmo com o Windows Update desligado: o Harle liga o serviço só durante a busca ou a instalação e desliga de novo no final, então nada fica pesando depois. Você vê a lista e escolhe quais instalar. Um ponto de restauração é criado antes. Os de placa de vídeo vêm desmarcados: o do site do fabricante, logo abaixo, é mais novo.'
+    $c.FindName('Title').Text = 'Dispositivos sem driver'
+    $c.FindName('Intro').Text = 'O que aparece com aviso amarelo no Gerenciador de Dispositivos. O Harle procura o driver pelo ID de hardware: primeiro no kit do pendrive, se tiver um conectado, e depois no Catálogo do Microsoft Update, que tem os mesmos drivers oficiais do Windows Update e funciona mesmo em Windows sem ele (Ghost Spectre e outros com debloat). Antes de instalar, o Harle confere o SHA-256 e a assinatura da Microsoft e se o driver é mesmo para aquele dispositivo. Um ponto de restauração é criado antes.'
     $rows = $c.FindName('Rows')
+    $items = @(if ($script:DevScan) { $script:DevScan.Items })
+    $kitMap = if ($script:DevScan) { $script:DevScan.Kit } else { @{} }
     $bar = New-Object System.Windows.Controls.WrapPanel
-    New-OnlineButton $bar $(if ($script:DrvScan) { 'Procurar de novo' } else { 'Procurar drivers' }) $(if ($script:DrvScan) { 'Ghost' } else { 'Primary' }) $null { try { Invoke-DriverScan } catch { Show-Error $_ } }
-    $ups = @(if ($script:DrvScan) { $script:DrvScan.Updates })
-    if ($ups.Count -gt 0) { New-OnlineButton $bar 'Instalar os marcados' 'Primary' $null { try { Invoke-DriverInstall } catch { Show-Error $_ } } }
+    if (-not $script:DevScan) { New-OnlineButton $bar 'Verificar dispositivos' 'Primary' $null { try { Invoke-DeviceScan } catch { Show-Error $_ } } }
+    else {
+        $searchable = @($items | Where-Object { @($_.Hw).Count -gt 0 } | ForEach-Object { [string]$_.Id })
+        $found = @($items | Where-Object { $script:DevFound.ContainsKey([string]$_.Id) -and @($script:DevFound[[string]$_.Id].Rows).Count -gt 0 } | ForEach-Object { [string]$_.Id })
+        $inKit = @($items | Where-Object { $kitMap.ContainsKey([string]$_.Id) } | ForEach-Object { [string]$_.Id })
+        if ($inKit.Count -gt 0) { New-OnlineButton $bar (Tx 'Instalar do kit ({0})' $inKit.Count) 'Primary' ([string[]]$inKit) { param($b, $e) try { Invoke-KitDeviceInstall ([string[]]$b.Tag) } catch { Show-Error $_ } } }
+        if ($searchable.Count -gt 1) { New-OnlineButton $bar 'Procurar todos no catálogo' $(if ($found.Count -gt 0) { 'Ghost' } else { 'Primary' }) ([string[]]$searchable) { param($b, $e) try { Invoke-CatalogSearch ([string[]]$b.Tag) } catch { Show-Error $_ } } }
+        if ($found.Count -gt 1) { New-OnlineButton $bar (Tx 'Instalar todos os encontrados ({0})' $found.Count) 'Primary' ([string[]]$found) { param($b, $e) try { Invoke-CatalogInstall ([string[]]$b.Tag) } catch { Show-Error $_ } } }
+        New-OnlineButton $bar 'Verificar de novo' 'Ghost' $null { try { Invoke-DeviceScan } catch { Show-Error $_ } }
+    }
     [void]$rows.Children.Add($bar)
-    foreach ($r in @($script:DrvResult)) { [void](Add-OnlineRow $rows $(if ($r.Ok) { 'ok' } else { 'bad' }) $r.Title $(if ($r.Ok) { 'Instalado.' } else { 'Não instalou. O motivo está no log.' })) }
-    if ($script:DrvScan -and $ups.Count -eq 0 -and -not $script:DrvScan.Error) { [void](Add-OnlineRow $rows 'ok' 'Nenhum driver pendente no Windows Update' 'O Windows já tem tudo o que o Windows Update oferece para este PC.') }
-    if ($script:DrvScan -and $script:DrvScan.Error) { [void](Add-OnlineRow $rows 'bad' 'O Windows Update não respondeu' (Get-WuErrorText $script:DrvScan.Error)) }
-    if ($script:DrvScan -and $script:DrvScan.Opened -and -not $script:DrvScan.Error) { [void](Add-OnlineRow $rows 'unknown' 'O Windows Update deste PC estava desligado' 'O Harle ligou o serviço só durante a busca e já desligou de novo. Na instalação acontece o mesmo; nada fica rodando depois.') }
-    foreach ($u in $ups) {
-        $info = @()
-        if ($u.Maker) { $info += $u.Maker }
-        if ($u.Class) { $info += $u.Class }
-        if ($u.Date) { $info += ([datetime]$u.Date).ToString('dd/MM/yyyy') }
-        if ($u.Size -gt 0) { $info += (Format-MemMB ($u.Size / 1MB)) }
-        $note = if (-not (Test-DriverDefaultPick $u)) { 'placa de vídeo' } else { '' }
-        $g = New-Object System.Windows.Controls.Grid
-        $g.Margin = New-Object System.Windows.Thickness 0, 6, 0, 6
-        $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = New-Object System.Windows.GridLength 1, ([System.Windows.GridUnitType]::Star); $g.ColumnDefinitions.Add($c1)
-        $c2 = New-Object System.Windows.Controls.ColumnDefinition; $c2.Width = [System.Windows.GridLength]::Auto; $g.ColumnDefinitions.Add($c2)
-        $sp = New-Object System.Windows.Controls.StackPanel; $sp.Margin = New-Object System.Windows.Thickness 0, 0, 16, 0
-        $t = New-DiskText ([string]$u.Title) 13 'Text'; $t.FontWeight = 'SemiBold'
-        $d = New-DiskText (($info -join '  ·  ') + $(if ($note) { '  ·  ' + (Tr $note) } else { '' })) 12 'Muted'
-        [void]$sp.Children.Add($t); [void]$sp.Children.Add($d); [void]$g.Children.Add($sp)
-        $sw = New-Object System.Windows.Controls.CheckBox
-        $sw.Style = $script:Window.FindResource('Switch'); $sw.VerticalAlignment = 'Center'
-        $sw.IsChecked = [bool]$script:DrvPick[$u.Id]; $sw.Tag = $u.Id; $sw.IsEnabled = -not $script:Busy
-        $sw.Add_Click({ param($s, $e) $script:DrvPick[[string]$s.Tag] = [bool]$s.IsChecked })
-        [System.Windows.Controls.Grid]::SetColumn($sw, 1); [void]$g.Children.Add($sw)
-        [void]$rows.Children.Add($g)
+    if ($script:DevScan -and $script:DevScan.Error) { [void](Add-OnlineRow $rows 'bad' 'Não deu para ler os dispositivos' ([string]$script:DevScan.Error)) }
+    elseif ($script:DevScan -and $items.Count -eq 0) { [void](Add-OnlineRow $rows 'ok' 'Nenhum dispositivo sem driver' 'Todos os dispositivos conectados têm driver e estão funcionando.') }
+    foreach ($d in $items) {
+        $id = [string]$d.Id
+        $hw = @($d.Hw)
+        $body = if ($d.Basic) { Tr 'Está usando o driver básico da Microsoft: sem aceleração 3D, os jogos não rodam direito. O melhor é o driver do fabricante, pelo site oficial no cartão Placa de vídeo e chipset, logo abaixo.' } else { Tr (Get-DeviceCodeText ([int]$d.Code)) }
+        $vendor = Get-HwVendor $hw
+        if ($vendor) { $body += ' ' + (Tx 'Fabricante provável: {0}.' $vendor) }
+        if ($hw.Count -gt 0) { $body += "`n" + (Tx 'ID de hardware: {0}' ([string]$hw[0])) }
+        else { $body += "`n" + (Tr 'Esse dispositivo não informa um ID de hardware.') }
+        $fr = $script:DevFound[$id]
+        $dn = $script:DevDone[$id]
+        if ($dn) { $body += "`n" + [string]$dn.Text }
+        elseif ($kitMap.ContainsKey($id)) { $body += "`n" + (Tr 'O kit do pendrive tem o driver deste dispositivo.') }
+        if ($fr -and -not $dn) {
+            $best = @($fr.Rows) | Select-Object -First 1
+            if ($best) {
+                $info = @([string]$best.Title)
+                if ($best.Date) { $info += ([datetime]$best.Date).ToString('dd/MM/yyyy') }
+                if ($best.Size -gt 0) { $info += (Format-MemMB ($best.Size / 1MB)) }
+                $body += "`n" + (Tx 'Encontrado no catálogo: {0}' ($info -join '  ·  '))
+                if ($best.Size -gt 300MB) { $body += ' ' + (Tr 'É um download grande.') }
+            } elseif ($fr.Error) { $body += "`n" + (Tx 'O catálogo não respondeu: {0}' ([string]$fr.Error)) }
+            else { $body += "`n" + (Tr 'O catálogo da Microsoft não tem driver para este ID. Procure o ID no Google ou no site de suporte do fabricante da placa-mãe ou do notebook, pelo modelo exato.') }
+        }
+        $lvl = if ($dn -and $dn.Ok) { 'ok' } elseif ($d.Basic -or [int]$d.Code -eq 28) { 'bad' } else { 'warn' }
+        $row = Add-OnlineRow $rows $lvl ([string]$d.Name) $body
+        $wp = New-Object System.Windows.Controls.WrapPanel
+        $wp.Margin = New-Object System.Windows.Thickness 0, 6, 0, 0
+        if ($kitMap.ContainsKey($id)) { New-OnlineButton $wp 'Instalar do kit' 'Primary' ([string[]]@($id)) { param($b, $e) try { Invoke-KitDeviceInstall ([string[]]$b.Tag) } catch { Show-Error $_ } } }
+        if ($fr -and @($fr.Rows).Count -gt 0 -and -not ($dn -and $dn.Ok)) { New-OnlineButton $wp 'Instalar' 'Primary' ([string[]]@($id)) { param($b, $e) try { Invoke-CatalogInstall ([string[]]$b.Tag) } catch { Show-Error $_ } } }
+        if ($hw.Count -gt 0) {
+            New-OnlineButton $wp $(if ($fr) { 'Procurar de novo' } else { 'Procurar driver' }) 'Ghost' ([string[]]@($id)) { param($b, $e) try { Invoke-CatalogSearch ([string[]]$b.Tag) } catch { Show-Error $_ } }
+            New-OnlineButton $wp 'Copiar ID' 'Ghost' ([string]$hw[0]) { param($b, $e) if (Set-ClipboardSafe ([string]$b.Tag)) { Set-Status 'ID de hardware copiado. Cole no Google ou no site do fabricante.' } }
+        }
+        [void]$row.Children[1].Children.Add($wp)
     }
     [void]$panel.Children.Add($c)
-
-    # Dispositivos com problema
-    if ($script:DrvScan) {
-        $c = New-Xaml $GuideXaml
-        $c.FindName('Title').Text = 'Dispositivos com problema'
-        $c.FindName('Intro').Text = 'O que aparece com aviso amarelo no Gerenciador de Dispositivos.'
-        $rows = $c.FindName('Rows')
-        $probs = @($script:DrvScan.Problems)
-        if ($probs.Count -eq 0) { [void](Add-OnlineRow $rows 'ok' 'Nenhum dispositivo com problema' 'Todos os dispositivos conectados têm driver e estão funcionando.') }
-        foreach ($p in $probs) { [void](Add-OnlineRow $rows $(if ($p.Code -eq 45) { 'unknown' } else { 'warn' }) ([string]$p.Name) (Get-DeviceCodeText $p.Code)) }
-        if (@($probs | Where-Object { $_.Code -eq 28 }).Count -gt 0) {
-            $t = New-DiskText 'Se o Windows Update não tiver o driver de algum deles, baixe no site de suporte do fabricante da placa-mãe ou do notebook, procurando pelo modelo exato.' 12.5 'Text'
-            $t.Margin = New-Object System.Windows.Thickness 0, 4, 0, 4
-            [void]$rows.Children.Add($t)
-        }
-        [void]$panel.Children.Add($c)
-    }
 
     # Placa de video e chipset
     $c = New-Xaml $GuideXaml
@@ -8547,7 +8841,7 @@ function Show-Page([string]$Key) {
         'online'  { $ui.PageOnline.Visibility = 'Visible'; Update-OnlineView }
         'games'   { $ui.PageGames.Visibility = 'Visible'; Update-GamesView }
         'mem'     { $ui.PageMem.Visibility = 'Visible'; Update-MemView }
-        'drv'     { $ui.PageDrv.Visibility = 'Visible'; Update-DriversView }
+        'drv'     { $ui.PageDrv.Visibility = 'Visible'; Update-DriversView; if ($null -eq $script:DevScan -and -not $script:Busy) { Invoke-DeviceScan } }
         'disks'   { $ui.PageDisks.Visibility = 'Visible'; Update-DiskView; if ($null -eq $script:Disks) { Invoke-DiskScan; Update-DiskView } }
         'guide'   { $ui.PageGuide.Visibility = 'Visible' }
         'about'   { $ui.PageAbout.Visibility = 'Visible' }
@@ -8631,7 +8925,7 @@ $script:ui.BtnRefresh.Add_Click({
             'disks'   { Invoke-DiskScan; Update-DiskView }
             'online'  { Update-OnlineView; Set-Status 'Lista de overlays atualizada.' }
             'games'   { Update-GamesView; Set-Status 'Lista atualizada.' }
-            'drv'     { Invoke-DriverScan }
+            'drv'     { Invoke-DeviceScan }
             'measure' { Update-MeasureView; Set-Status 'Medição atualizada.' }
             'play'    { Update-PlayView;    Set-Status 'Lista atualizada.' }
             'boot'    { Update-BootView;    Set-Status 'Lista atualizada.' }

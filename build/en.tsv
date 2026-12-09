@@ -1311,7 +1311,7 @@ App da NVIDIA (baixa e atualiza o driver GeForce)	NVIDIA app (downloads and upda
 Assistente de Driver e Suporte da Intel	Intel Driver & Support Assistant
 Baixando e instalando {0} drivers. Pode levar alguns minutos; a janela continua respondendo.	Downloading and installing {0} drivers. It may take a few minutes; the window stays responsive.
 Busca concluída: {0} drivers disponíveis.	Search finished: {0} drivers available.
-Chipset Intel: vem pelo Windows Update; o Assistente da Intel confere se falta algo	Intel chipset: comes through Windows Update; the Intel Assistant checks if anything is missing
+Chipset Intel: o Assistente da Intel confere se falta algo	Intel chipset: the Intel Assistant checks if anything is missing
 Configurado errado: reinstale o driver.	Configured incorrectly: reinstall the driver.
 Criando um ponto de restauração do Windows antes de instalar...	Creating a Windows restore point before installing...
 Dispositivos com problema	Devices with problems
@@ -1401,7 +1401,7 @@ O kit não tem drivers.	The kit has no drivers.
 O kit não terminou: {0}	The kit didn't finish: {0}
 O que a maioria dos jogos e launchers atuais usa.	What most current games and launchers use.
 Pacotes que os jogos precisam e que o Windows não traz depois de formatar (é o que o "AIO Runtimes" instala). O Harle usa só os instaladores oficiais da Microsoft e confere a assinatura digital de cada um antes de rodar. Se houver um kit no pendrive, instala de lá sem internet; senão, baixa direto da Microsoft.	Packages games need that Windows doesn't include after formatting (what "AIO Runtimes" installs). Harle only uses Microsoft's official installers and checks each one's digital signature before running it. If there's a kit on a USB drive, it installs from there without internet; otherwise it downloads straight from Microsoft.
-Para depois de formatar: kit no pendrive com os drivers deste PC, runtimes para jogos, drivers do Windows Update e os sites oficiais de vídeo e chipset.	For after formatting: a USB kit with this PC's drivers, game runtimes, Windows Update drivers and the official graphics and chipset sites.
+Para depois de formatar: kit no pendrive com os drivers deste PC, runtimes para jogos, drivers que faltam pelo catálogo da Microsoft e os sites oficiais de vídeo e chipset.	For after formatting: a USB drive kit with this PC's drivers, runtimes for games, missing drivers from the Microsoft catalog and the official video and chipset sites.
 Runtimes para jogos	Game runtimes
 Runtimes: {0} instalados, {1} com falha.	Runtimes: {0} installed, {1} failed.
 Salvando os drivers deste PC e montando o kit. Pode levar alguns minutos...	Saving this PC's drivers and building the kit. It may take a few minutes...
@@ -1439,3 +1439,49 @@ Salvar o kit no pendrive	Save the kit to the USB drive
 Abrir o 3DP Net	Open 3DP Net
 Abrindo o 3DP Net. Ele descobre a placa de rede e instala o driver certo.	Opening 3DP Net. It detects the network card and installs the right driver.
 O 3DP Net não está no kit. Abrindo o site oficial para baixar.	3DP Net isn't in the kit. Opening the official site to download it.
+Dispositivos sem driver	Devices without a driver
+O que aparece com aviso amarelo no Gerenciador de Dispositivos. O Harle procura o driver pelo ID de hardware: primeiro no kit do pendrive, se tiver um conectado, e depois no Catálogo do Microsoft Update, que tem os mesmos drivers oficiais do Windows Update e funciona mesmo em Windows sem ele (Ghost Spectre e outros com debloat). Antes de instalar, o Harle confere o SHA-256 e a assinatura da Microsoft e se o driver é mesmo para aquele dispositivo. Um ponto de restauração é criado antes.	What shows a yellow warning in Device Manager. Harle looks for the driver by hardware ID: first in the USB drive kit, if one is connected, then in the Microsoft Update Catalog, which has the same official drivers as Windows Update and works even on Windows without it (Ghost Spectre and other debloated builds). Before installing, Harle checks the SHA-256, the Microsoft signature and that the driver really is for that device. A restore point is created first.
+Verificar dispositivos	Check devices
+Instalar do kit ({0})	Install from kit ({0})
+Procurar todos no catálogo	Search all in the catalog
+Instalar todos os encontrados ({0})	Install all found ({0})
+Não deu para ler os dispositivos	Couldn't read the devices
+Nenhum dispositivo sem driver	No devices without a driver
+Está usando o driver básico da Microsoft: sem aceleração 3D, os jogos não rodam direito. O melhor é o driver do fabricante, pelo site oficial no cartão Placa de vídeo e chipset, logo abaixo.	It's using Microsoft's basic driver: no 3D acceleration, so games won't run properly. The manufacturer's driver is best, from the official site in the Graphics card and chipset card below.
+Fabricante provável: {0}.	Likely manufacturer: {0}.
+ID de hardware: {0}	Hardware ID: {0}
+Esse dispositivo não informa um ID de hardware.	This device doesn't report a hardware ID.
+O kit do pendrive tem o driver deste dispositivo.	The USB drive kit has the driver for this device.
+Encontrado no catálogo: {0}	Found in the catalog: {0}
+É um download grande.	It's a large download.
+O catálogo não respondeu: {0}	The catalog didn't respond: {0}
+O catálogo da Microsoft não tem driver para este ID. Procure o ID no Google ou no site de suporte do fabricante da placa-mãe ou do notebook, pelo modelo exato.	The Microsoft catalog has no driver for this ID. Search the ID on Google or on the support site of your motherboard or laptop maker, by the exact model.
+Instalar do kit	Install from kit
+Instalar	Install
+Procurar driver	Find driver
+Copiar ID	Copy ID
+ID de hardware copiado. Cole no Google ou no site do fabricante.	Hardware ID copied. Paste it on Google or on the manufacturer's site.
+Verificando os dispositivos...	Checking devices...
+Procurando os drivers no kit do pendrive...	Looking for drivers in the USB drive kit...
+Não deu para ler os dispositivos: {0}	Couldn't read the devices: {0}
+Nenhum dispositivo sem driver.	No devices without a driver.
+Um dispositivo sem driver. Use Procurar driver nele.	One device without a driver. Use Find driver on it.
+{0} dispositivos sem driver. Use Procurar driver em cada um ou Procurar todos no catálogo.	{0} devices without a driver. Use Find driver on each one or Search all in the catalog.
+Esse dispositivo não informa um ID de hardware, então não dá para procurar o driver.	This device doesn't report a hardware ID, so its driver can't be searched.
+Procurando no catálogo da Microsoft ({0} de {1}): {2}	Searching the Microsoft catalog ({0} of {1}): {2}
+O catálogo da Microsoft não respondeu: {0}	The Microsoft catalog didn't respond: {0}
+Busca concluída: driver encontrado para {0} de {1} dispositivos.	Search done: driver found for {0} of {1} devices.
+Procure os drivers no catálogo antes de instalar.	Search the catalog for drivers before installing.
+Baixando e instalando o driver ({0} de {1}): {2}. A janela continua respondendo.	Downloading and installing the driver ({0} of {1}): {2}. The window stays responsive.
+Instalado: {0}.	Installed: {0}.
+nenhum candidato serviu.	no candidate worked.
+Não instalou. Último motivo: {0}	Didn't install. Last reason: {0}
+Drivers: {0} instalados, {1} sem sucesso.	Drivers: {0} installed, {1} unsuccessful.
+O kit não tem driver para esse dispositivo.	The kit has no driver for this device.
+o catálogo não entregou o arquivo	the catalog didn't provide the file
+endereço fora da Microsoft	address outside Microsoft
+SHA-256 diferente do informado pelo catálogo	SHA-256 differs from the one the catalog reported
+arquivo sem a assinatura da Microsoft	file without Microsoft's signature
+o driver não é para este dispositivo ou para este Windows	the driver isn't for this device or this Windows
+o Windows não achou um dispositivo que use este driver	Windows didn't find a device that uses this driver
+instalou, mas o Windows não usou no dispositivo	installed, but Windows didn't use it on the device
